@@ -1,0 +1,9 @@
+{
+  "name": "Studio Capta e Presta",
+  "description": "Uma plataforma cinematográfica para gerar takes de cinema da jornada de Helena, utilizando IA Generativa de vídeo para transformar burocracia em dignidade.",
+  "requestFramePermissions": [
+    "camera",
+    "microphone",
+    "geolocation"
+  ]
+}
