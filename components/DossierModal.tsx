@@ -1,6 +1,9 @@
 
-import React from 'react';
-import { AuditLog, Evidence, BrandKit, Scene } from '../types';
+import React, { useState } from 'react';
+import { AuditLog, Evidence, BrandKit, Scene, OSCProjectType } from '../types';
+import { buildC2PASidecarManifest } from '../utils/provenance';
+import { generateDossierPdf, applyPadesStub, DossierPdfState } from '../utils/dossierPdf';
+import { signPadesStub, verifyPadesStub, PadesSignature } from '../services/pades';
 
 interface DossierModalProps {
   isOpen: boolean;
@@ -10,14 +13,144 @@ interface DossierModalProps {
   brandKit: BrandKit;
   scenes: Scene[];
   onExportProvenance: () => void;
+  projectType?: OSCProjectType;
 }
 
-const DossierModal: React.FC<DossierModalProps> = ({ isOpen, onClose, auditLogs, evidences, brandKit, scenes, onExportProvenance }) => {
+const DossierModal: React.FC<DossierModalProps> = ({ 
+  isOpen, 
+  onClose, 
+  auditLogs, 
+  evidences, 
+  brandKit, 
+  scenes, 
+  onExportProvenance,
+  projectType = OSCProjectType.ACCOUNTABILITY_REPORT
+}) => {
+  const [dossierState, setDossierState] = useState<DossierPdfState | null>(null);
+  const [padesSignature, setPadesSignature] = useState<PadesSignature | null>(null);
+  const [padesStatus, setPadesStatus] = useState<'idle' | 'ready' | 'signing' | 'signed' | 'verified' | 'invalid' | 'error'>('idle');
+  const [busy, setBusy] = useState(false);
+  const [statusMessage, setStatusMessage] = useState<string | null>(null);
+
   if (!isOpen) return null;
 
   const masteredScenes = scenes.filter(s => s.status === 'MASTERED').length;
   const totalScenes = scenes.length;
-  const complianceScore = Math.round((masteredScenes / totalScenes) * 100);
+  const complianceScore = totalScenes > 0 ? Math.round((masteredScenes / totalScenes) * 100) : 0;
+
+  const downloadBytes = (bytes: Uint8Array, filename: string) => {
+    const blob = new Blob([bytes], { type: 'application/pdf' });
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement('a');
+    anchor.href = url;
+    anchor.download = filename;
+    anchor.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const downloadJson = (data: any, filename: string) => {
+    const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement('a');
+    anchor.href = url;
+    anchor.download = filename;
+    anchor.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const handleGeneratePdf = async () => {
+    setBusy(true);
+    setStatusMessage(null);
+    try {
+      const state = await generateDossierPdf({
+        brandKit,
+        scenes,
+        evidences,
+        auditLogs,
+        projectType
+      });
+      setDossierState(state);
+      setPadesSignature(null);
+      setPadesStatus('ready');
+      downloadBytes(state.pdfBytes, `dossie_capta_presta_${state.generatedAt.split('T')[0]}.pdf`);
+      setStatusMessage('PDF do dossie gerado com sucesso.');
+    } catch (error: any) {
+      setPadesStatus('error');
+      setStatusMessage(error?.message || 'Falha ao gerar PDF do dossie.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleExportSidecar = async () => {
+    setBusy(true);
+    setStatusMessage(null);
+    try {
+      const manifest = await buildC2PASidecarManifest(
+        scenes,
+        evidences,
+        auditLogs,
+        brandKit,
+        dossierState?.documentHash
+      );
+      downloadJson(manifest, `provenance_sidecar_${new Date().toISOString().split('T')[0]}.json`);
+      onExportProvenance?.();
+      setStatusMessage('Sidecar de proveniencia exportado.');
+    } catch (error: any) {
+      setStatusMessage(error?.message || 'Falha ao exportar proveniencia.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSignPades = async () => {
+    setBusy(true);
+    setStatusMessage(null);
+    try {
+      let baseState = dossierState;
+      if (!baseState) {
+        baseState = await generateDossierPdf({
+          brandKit,
+          scenes,
+          evidences,
+          auditLogs,
+          projectType
+        });
+        setDossierState(baseState);
+      }
+      setPadesStatus('signing');
+      const signature = await signPadesStub(baseState.pdfBytes, 'Responsavel OSC');
+      const signedBytes = await applyPadesStub(baseState.pages, signature);
+      setPadesSignature(signature);
+      setPadesStatus('signed');
+      downloadBytes(signedBytes, `dossie_signed_${signature.signedAt.split('T')[0]}.pdf`);
+      setStatusMessage('Assinatura PAdES (stub) aplicada.');
+    } catch (error: any) {
+      setPadesStatus('error');
+      setStatusMessage(error?.message || 'Falha ao assinar PAdES.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleValidatePades = async () => {
+    if (!padesSignature || !dossierState) {
+      setPadesStatus('invalid');
+      setStatusMessage('Nenhuma assinatura disponivel para validacao.');
+      return;
+    }
+    setBusy(true);
+    try {
+      const result = await verifyPadesStub(padesSignature, dossierState.pdfBytes);
+      setPadesStatus(result.valid ? 'verified' : 'invalid');
+      setStatusMessage(result.reason);
+    } catch (error: any) {
+      setPadesStatus('error');
+      setStatusMessage(error?.message || 'Falha ao validar assinatura.');
+    } finally {
+      setBusy(false);
+    }
+  };
 
   return (
     <div className="fixed inset-0 z-[100] flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm">
@@ -56,6 +189,58 @@ const DossierModal: React.FC<DossierModalProps> = ({ isOpen, onClose, auditLogs,
             </div>
           </div>
 
+          {/* Status PAdES */}
+          <div className="bg-black/30 border border-white/10 p-5 rounded-2xl">
+            <div className="flex items-center justify-between mb-4">
+              <div>
+                <h3 className="text-[12px] font-black text-white uppercase tracking-widest">Assinatura PAdES</h3>
+                <p className="text-[9px] text-slate-500 uppercase font-bold mt-1">Fluxo stub com hash SHA-256 e pagina de assinatura.</p>
+              </div>
+              <div className="text-[9px] font-black uppercase text-[#D4AF37]">{padesStatus}</div>
+            </div>
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+              <div className="bg-black/40 border border-white/5 rounded-xl p-3">
+                <p className="text-[8px] text-slate-500 font-bold uppercase">Documento</p>
+                <p className="text-[9px] text-white font-mono break-all mt-1">{dossierState?.documentHash || 'Aguardando PDF'}</p>
+              </div>
+              <div className="bg-black/40 border border-white/5 rounded-xl p-3">
+                <p className="text-[8px] text-slate-500 font-bold uppercase">Assinatura</p>
+                <p className="text-[9px] text-white font-mono break-all mt-1">{padesSignature?.signatureHash || 'Nao assinada'}</p>
+              </div>
+              <div className="bg-black/40 border border-white/5 rounded-xl p-3">
+                <p className="text-[8px] text-slate-500 font-bold uppercase">Assinante</p>
+                <p className="text-[9px] text-white font-bold mt-1">{padesSignature?.signer || 'Responsavel OSC'}</p>
+                <p className="text-[8px] text-slate-500 mt-1">{padesSignature?.signedAt || '---'}</p>
+              </div>
+            </div>
+            {statusMessage && (
+              <p className="text-[9px] text-cyan-400 mt-3 uppercase font-bold">{statusMessage}</p>
+            )}
+            <div className="mt-4 grid grid-cols-1 md:grid-cols-3 gap-3">
+              <button
+                onClick={handleGeneratePdf}
+                disabled={busy}
+                className="py-2 bg-[#D4AF37] text-[#1A2B4C] rounded-xl text-[9px] font-black uppercase tracking-widest hover:scale-105 transition-all disabled:opacity-60"
+              >
+                Gerar PDF do Dossie
+              </button>
+              <button
+                onClick={handleSignPades}
+                disabled={busy}
+                className="py-2 bg-cyan-500/20 border border-cyan-500/40 text-cyan-300 rounded-xl text-[9px] font-black uppercase tracking-widest hover:bg-cyan-500/40 transition-all disabled:opacity-60"
+              >
+                Assinar PAdES (Stub)
+              </button>
+              <button
+                onClick={handleValidatePades}
+                disabled={busy}
+                className="py-2 bg-slate-800 border border-white/10 text-white rounded-xl text-[9px] font-black uppercase tracking-widest hover:border-[#D4AF37]/60 transition-all disabled:opacity-60"
+              >
+                Validar Assinatura
+              </button>
+            </div>
+          </div>
+
           {/* Audit Logs */}
           <div className="space-y-4">
             <h3 className="text-[12px] font-black text-white uppercase tracking-widest border-l-4 border-[#D4AF37] pl-3">
@@ -78,6 +263,25 @@ const DossierModal: React.FC<DossierModalProps> = ({ isOpen, onClose, auditLogs,
                   </div>
                 </div>
               ))}
+            </div>
+          </div>
+
+          {/* Evidence Hashes */}
+          <div className="space-y-4">
+            <h3 className="text-[12px] font-black text-white uppercase tracking-widest border-l-4 border-[#D4AF37] pl-3">
+              Hashes de Evidencias
+            </h3>
+            <div className="bg-black/20 rounded-2xl border border-white/5 divide-y divide-white/5">
+              {(dossierState?.evidenceHashes || []).map((entry, idx) => (
+                <div key={entry.evidenceId || idx} className="p-4">
+                  <p className="text-[10px] font-black text-white uppercase">{entry.label || `Evidencia ${idx + 1}`}</p>
+                  <p className="text-[8px] text-slate-400 uppercase">{entry.type} • {entry.source}</p>
+                  <p className="text-[8px] font-mono text-[#D4AF37] mt-2 break-all">{entry.combinedHash}</p>
+                </div>
+              ))}
+              {!dossierState?.evidenceHashes?.length && (
+                <p className="text-[8px] text-slate-600 text-center py-4 uppercase font-bold">Gere o dossie para calcular os hashes.</p>
+              )}
             </div>
           </div>
 
@@ -114,7 +318,7 @@ const DossierModal: React.FC<DossierModalProps> = ({ isOpen, onClose, auditLogs,
             Fechar
           </button>
           <button 
-            onClick={onExportProvenance}
+            onClick={handleExportSidecar}
             className="px-8 py-3 bg-[#D4AF37] text-[#1A2B4C] rounded-xl text-[10px] font-black uppercase tracking-widest shadow-xl hover:scale-105 transition-all"
           >
             Exportar Sidecar Proveniência (.json)
