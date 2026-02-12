@@ -14,6 +14,15 @@ export interface PadesVerification {
   reason: string;
 }
 
+export interface PadesValidationReport {
+  generatedAt: string;
+  profile: 'PAdES-STUB-SHA256';
+  result: 'valid' | 'invalid';
+  reason: string;
+  documentHash: string;
+  signature: PadesSignature;
+}
+
 export async function signPadesStub(pdfBytes: Uint8Array, signer: string): Promise<PadesSignature> {
   const signedAt = new Date().toISOString();
   const documentHash = await hashBytes(pdfBytes);
@@ -41,4 +50,19 @@ export async function verifyPadesStub(signature: PadesSignature, pdfBytes: Uint8
   }
 
   return { valid: true, reason: 'Assinatura valida (stub)' };
+}
+
+export function buildPadesValidationReport(
+  signature: PadesSignature,
+  verification: PadesVerification,
+  documentHash: string
+): PadesValidationReport {
+  return {
+    generatedAt: new Date().toISOString(),
+    profile: 'PAdES-STUB-SHA256',
+    result: verification.valid ? 'valid' : 'invalid',
+    reason: verification.reason,
+    documentHash,
+    signature
+  };
 }

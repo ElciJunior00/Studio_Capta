@@ -3,7 +3,7 @@ import React, { useState } from 'react';
 import { AuditLog, Evidence, BrandKit, Scene, OSCProjectType } from '../types';
 import { buildC2PASidecarManifest } from '../utils/provenance';
 import { generateDossierPdf, applyPadesStub, DossierPdfState } from '../utils/dossierPdf';
-import { signPadesStub, verifyPadesStub, PadesSignature } from '../services/pades';
+import { signPadesStub, verifyPadesStub, buildPadesValidationReport, PadesSignature, PadesValidationReport } from '../services/pades';
 
 interface DossierModalProps {
   isOpen: boolean;
@@ -28,6 +28,7 @@ const DossierModal: React.FC<DossierModalProps> = ({
 }) => {
   const [dossierState, setDossierState] = useState<DossierPdfState | null>(null);
   const [padesSignature, setPadesSignature] = useState<PadesSignature | null>(null);
+  const [validationReport, setValidationReport] = useState<PadesValidationReport | null>(null);
   const [padesStatus, setPadesStatus] = useState<'idle' | 'ready' | 'signing' | 'signed' | 'verified' | 'invalid' | 'error'>('idle');
   const [busy, setBusy] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
@@ -71,8 +72,9 @@ const DossierModal: React.FC<DossierModalProps> = ({
       });
       setDossierState(state);
       setPadesSignature(null);
+      setValidationReport(null);
       setPadesStatus('ready');
-      downloadBytes(state.pdfBytes, `dossie_capta_presta_${state.generatedAt.split('T')[0]}.pdf`);
+      downloadBytes(state.pdfBytes, 'dossie.pdf');
       setStatusMessage('PDF do dossie gerado com sucesso.');
     } catch (error: any) {
       setPadesStatus('error');
@@ -122,8 +124,9 @@ const DossierModal: React.FC<DossierModalProps> = ({
       const signature = await signPadesStub(baseState.pdfBytes, 'Responsavel OSC');
       const signedBytes = await applyPadesStub(baseState.pages, signature);
       setPadesSignature(signature);
+      setValidationReport(null);
       setPadesStatus('signed');
-      downloadBytes(signedBytes, `dossie_signed_${signature.signedAt.split('T')[0]}.pdf`);
+      downloadBytes(signedBytes, 'dossie_signed.pdf');
       setStatusMessage('Assinatura PAdES (stub) aplicada.');
     } catch (error: any) {
       setPadesStatus('error');
@@ -136,15 +139,20 @@ const DossierModal: React.FC<DossierModalProps> = ({
   const handleValidatePades = async () => {
     if (!padesSignature || !dossierState) {
       setPadesStatus('invalid');
+      setValidationReport(null);
       setStatusMessage('Nenhuma assinatura disponivel para validacao.');
       return;
     }
     setBusy(true);
     try {
       const result = await verifyPadesStub(padesSignature, dossierState.pdfBytes);
+      const report = buildPadesValidationReport(padesSignature, result, dossierState.documentHash);
+      setValidationReport(report);
+      downloadJson(report, 'pades_validation.json');
       setPadesStatus(result.valid ? 'verified' : 'invalid');
-      setStatusMessage(result.reason);
+      setStatusMessage(`${result.reason}. Relatorio exportado como pades_validation.json.`);
     } catch (error: any) {
+      setValidationReport(null);
       setPadesStatus('error');
       setStatusMessage(error?.message || 'Falha ao validar assinatura.');
     } finally {
@@ -212,6 +220,20 @@ const DossierModal: React.FC<DossierModalProps> = ({
                 <p className="text-[9px] text-white font-bold mt-1">{padesSignature?.signer || 'Responsavel OSC'}</p>
                 <p className="text-[8px] text-slate-500 mt-1">{padesSignature?.signedAt || '---'}</p>
               </div>
+            </div>
+            <div className="mt-3 bg-black/40 border border-white/5 rounded-xl p-3">
+              <p className="text-[8px] text-slate-500 font-bold uppercase">Validacao</p>
+              {validationReport ? (
+                <>
+                  <p className={`text-[9px] font-black uppercase mt-1 ${validationReport.result === 'valid' ? 'text-green-400' : 'text-red-400'}`}>
+                    {validationReport.result === 'valid' ? 'Assinatura valida' : 'Assinatura invalida'}
+                  </p>
+                  <p className="text-[8px] text-slate-400 mt-1">{validationReport.reason}</p>
+                  <p className="text-[8px] text-slate-500 mt-1">{new Date(validationReport.generatedAt).toLocaleString()}</p>
+                </>
+              ) : (
+                <p className="text-[8px] text-slate-500 mt-1">Execute a validacao para gerar o relatorio JSON.</p>
+              )}
             </div>
             {statusMessage && (
               <p className="text-[9px] text-cyan-400 mt-3 uppercase font-bold">{statusMessage}</p>
